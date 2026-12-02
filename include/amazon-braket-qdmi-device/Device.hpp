@@ -400,6 +400,8 @@ private:
 
   QDMI_Program_Format format_ = QDMI_PROGRAM_FORMAT_QASM3;
   std::vector<std::string> programs_;
+  const bool requireProgramSet_ = amazon::braket::qdmi::detail::getEnvironment(
+                                      "QDMI_STUDY_REQUIRE_PROGRAM_SET") == "1";
   bool programSet_ = false;
   size_t shots_ = 100;
   std::string taskArn_;
