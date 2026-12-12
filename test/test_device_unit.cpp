@@ -4788,6 +4788,87 @@ TEST_F(AmazonBraketQDMILocalJobTest, StudyPollsSingletonProgramSetOnDemand) {
   EXPECT_EQ(observedS3->getObjectCalls(), 1U);
 }
 
+#if GTEST_HAS_DEATH_TEST
+/// Drives the local job fixture by hand, so that tracing can be switched on
+/// before the fixture makes its first device call.
+class TracedLocalJobRun : public AmazonBraketQDMILocalJobTest {
+public:
+  void TestBody() override {
+    const ScopedEnvironment manualPoll("QDMI_STUDY_MANUAL_POLL", "1");
+    // Read the trace while it is still open: only flushed records are there.
+    bool complete = true;
+    const auto readEvents = [&complete] {
+      std::vector<std::string> events;
+      std::ifstream input(std::getenv("QDMI_STUDY_TRACE"));
+      complete = true;
+      for (std::string line; std::getline(input, line);) {
+        const Aws::Utils::Json::JsonValue record(line);
+        complete = complete && record.WasParseSuccessful();
+        events.emplace_back(record.WasParseSuccessful()
+                                ? record.View().GetString("event")
+                                : "");
+      }
+      return events;
+    };
+
+    Aws::Braket::Model::GetQuantumTaskResult task;
+    task.WithStatus(Aws::Braket::Model::QuantumTaskStatus::COMPLETED);
+    AMAZON_BRAKET_QDMI_Device_Session_TestAccess::setClient(
+        session, std::make_unique<StubBraketClient>(task));
+    auto* const job = createConfiguredJob(session);
+    ASSERT_NE(job, nullptr);
+    constexpr char uri[] = "s3://results/tasks";
+    ASSERT_EQ(AMAZON_BRAKET_QDMI_device_job_set_parameter(
+                  job, AMAZON_BRAKET_QDMI_DEVICE_JOB_PARAMETER_OUTPUTS3URI,
+                  sizeof(uri), uri),
+              QDMI_SUCCESS);
+    ASSERT_EQ(submitAndAwaitAcceptance(job), QDMI_SUCCESS);
+    // The submission thread flushes once it has completed the submission.
+    auto events = readEvents();
+    for (int attempt = 0;
+         attempt < 500 && std::ranges::count(events, "accepted") == 0;
+         ++attempt) {
+      std::this_thread::sleep_for(std::chrono::milliseconds{10});
+      events = readEvents();
+    }
+    EXPECT_EQ(std::ranges::count(events, "accepted"), 1);
+
+    QDMI_Job_Status status{};
+    ASSERT_EQ(AMAZON_BRAKET_QDMI_device_job_check(job, &status), QDMI_SUCCESS);
+    events = readEvents();
+    EXPECT_TRUE(complete);
+    EXPECT_EQ(std::ranges::count(events, "provider_timing"), 1);
+    // The flush follows the outermost span of the call.
+    ASSERT_FALSE(events.empty());
+    EXPECT_EQ(events.back(), "job_check_entry");
+  }
+
+  void run() {
+    SetUp();
+    if (!HasFatalFailure()) {
+      TestBody();
+    }
+  }
+};
+
+TEST(StudyTraceDeathTest, KeepsAcceptedAndTerminalRecordsBeforeExit) {
+  GTEST_FLAG_SET(death_test_style, "threadsafe");
+  ASSERT_EXIT(
+      {
+        const auto path =
+            testing::TempDir() + "braket-flush-" +
+            std::to_string(
+                std::chrono::steady_clock::now().time_since_epoch().count());
+        const ScopedEnvironment trace("QDMI_STUDY_TRACE", path.c_str());
+        TracedLocalJobRun traced;
+        traced.run();
+        static_cast<void>(std::remove(path.c_str()));
+        std::_Exit(::testing::Test::HasFailure() ? 1 : 0);
+      },
+      ::testing::ExitedWithCode(0), "");
+}
+#endif
+
 TEST_F(AmazonBraketQDMILocalJobTest, ProgramSetsUseOneTaskAndOrderedResults) {
   const auto wirePath =
       testing::TempDir() + "braket-wire-" +

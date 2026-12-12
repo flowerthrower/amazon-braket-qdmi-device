@@ -2209,8 +2209,11 @@ auto AMAZON_BRAKET_QDMI_Device_Job_impl_d::submit() -> QDMI_STATUS try {
     const std::scoped_lock lock(jobMutex_);
     jobHandle_ = submission->get_future().share();
     status_.store(QDMI_JOB_STATUS_SUBMITTED);
-    if (!session_->submissionExecutor_->Submit(
-            [submission] { (*submission)(); })) {
+    if (!session_->submissionExecutor_->Submit([submission] {
+          (*submission)();
+          /// The submission is complete, so no caller waits for this write.
+          braket_study_trace::flush();
+        })) {
       jobHandle_ = {};
       submitting_ = false;
       submissionError_.store(QDMI_ERROR_FATAL);
@@ -2362,6 +2365,7 @@ auto AMAZON_BRAKET_QDMI_Device_Job_impl_d::updateFromTask(
     const auto record =
         braket_study_trace::providerTiming(taskArn_.c_str(), task);
     std::fprintf(output, "%s\n", record.View().WriteCompact().c_str());
+    braket_study_trace::FlushScope::request();
   }
   status_.store(*status);
   return QDMI_SUCCESS;
@@ -2375,6 +2379,8 @@ auto AMAZON_BRAKET_QDMI_Device_Job_impl_d::check(QDMI_Job_Status* status) const
 auto AMAZON_BRAKET_QDMI_Device_Job_impl_d::refreshStatus(
     QDMI_Job_Status* status, std::optional<size_t>* queuePosition) const
     -> QDMI_STATUS try {
+  /// Declared first so that the flush follows the span and both locks.
+  const braket_study_trace::FlushScope flushScope;
   const braket_study_trace::Arguments args{
       {"queuePosition", queuePosition != nullptr}};
   braket_study_trace::Span trace{"refresh_status", session_, this, -1,
@@ -2913,6 +2919,7 @@ int AMAZON_BRAKET_QDMI_device_initialize() try {
  * @return QDMI_SUCCESS on successful finalization
  */
 int AMAZON_BRAKET_QDMI_device_finalize() try {
+  const braket_study_trace::FlushScope flushScope{true};
   braket_study_trace::Span trace{"device_finalize"};
   const std::scoped_lock lock(gAWSInitMutex);
   if (gAWSInitialized) {
@@ -2973,6 +2980,7 @@ int AMAZON_BRAKET_QDMI_device_session_init(
  */
 void AMAZON_BRAKET_QDMI_device_session_free(
     AMAZON_BRAKET_QDMI_Device_Session session) {
+  const braket_study_trace::FlushScope flushScope{true};
   braket_study_trace::Span trace{"session_free", session};
   amazon::braket::qdmi::Device::get().sessionFree(session);
 }
@@ -3101,6 +3109,7 @@ int AMAZON_BRAKET_QDMI_device_session_retrieve_device_job_by_id(
  * @param job The job handle to free
  */
 void AMAZON_BRAKET_QDMI_device_job_free(AMAZON_BRAKET_QDMI_Device_Job job) {
+  const braket_study_trace::FlushScope flushScope{true};
   braket_study_trace::Span trace{"job_free", nullptr, job};
   if (job != nullptr) {
     job->getSession()->freeDeviceJob(job);
@@ -3229,6 +3238,7 @@ int AMAZON_BRAKET_QDMI_device_job_cancel(AMAZON_BRAKET_QDMI_Device_Job job) {
  */
 int AMAZON_BRAKET_QDMI_device_job_check(AMAZON_BRAKET_QDMI_Device_Job job,
                                         QDMI_Job_Status* status) {
+  const braket_study_trace::FlushScope flushScope;
   braket_study_trace::Span trace{"job_check_entry", nullptr, job};
   return job == nullptr ? QDMI_ERROR_INVALIDARGUMENT : job->check(status);
 }
@@ -3246,6 +3256,7 @@ int AMAZON_BRAKET_QDMI_device_job_check(AMAZON_BRAKET_QDMI_Device_Job job,
  */
 int AMAZON_BRAKET_QDMI_device_job_wait(AMAZON_BRAKET_QDMI_Device_Job job,
                                        const size_t timeout) {
+  const braket_study_trace::FlushScope flushScope;
   const braket_study_trace::Arguments args{{"timeout", timeout}};
   braket_study_trace::Span trace{"job_wait", nullptr, job, -1, args.json};
   return job == nullptr ? QDMI_ERROR_INVALIDARGUMENT : job->wait(timeout);

@@ -44,6 +44,53 @@ inline auto stream() noexcept -> std::FILE* {
   return output;
 }
 
+/// Hand buffered records to the operating system so that they survive a killed
+/// process. Does nothing when tracing is off.
+inline void flush() noexcept {
+  if (auto* output = stream(); output != nullptr) {
+    std::fflush(output);
+  }
+}
+
+/// Postpones the flushes requested on this thread until the outermost scope
+/// ends. Declared before the spans of a call, it writes after their records,
+/// outside their timed regions.
+class FlushScope {
+public:
+  explicit FlushScope(const bool flushAtEnd = false) noexcept {
+    auto& current = state();
+    ++current.depth;
+    current.requested = current.requested || flushAtEnd;
+  }
+  FlushScope(const FlushScope&) = delete;
+  auto operator=(const FlushScope&) -> FlushScope& = delete;
+  ~FlushScope() {
+    if (auto& current = state(); --current.depth == 0 && current.requested) {
+      current.requested = false;
+      flush();
+    }
+  }
+
+  /// Flush now, or when the outermost scope on this thread ends.
+  static void request() noexcept {
+    if (auto& current = state(); current.depth == 0) {
+      flush();
+    } else {
+      current.requested = true;
+    }
+  }
+
+private:
+  struct State {
+    int depth = 0;
+    bool requested = false;
+  };
+  static auto state() noexcept -> State& {
+    thread_local State current;
+    return current;
+  }
+};
+
 inline auto now() noexcept -> long long {
   return std::chrono::duration_cast<std::chrono::nanoseconds>(
              std::chrono::steady_clock::now().time_since_epoch())
